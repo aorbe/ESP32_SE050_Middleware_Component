@@ -135,7 +135,7 @@ i2c_error_t axI2CRead(void* conn_ctx, unsigned char bus, unsigned char addr, uns
         return I2C_FAILED;
     }
     
-    rc = i2c_master_receive(se50_dev_handle, pRx, rxLen, 2000);
+    rc = i2c_master_receive(se50_dev_handle, pRx, rxLen, 1000);
     return (rc == ESP_OK) ? I2C_OK : I2C_FAILED;
     
 }

@@ -81,9 +81,8 @@ set(COMPONENT_INCLUDEDIRS
                             "simw-top/sss/ex/src"
                             #"simw-top/sss/port/default"
                             "simw-top/sss/plugin/mbedtls"
-                            "simw-top/ext/mbedtls/include"
                             # ---> !!!!CHANGE WITH RELATIVE PATH!!!! <---
-                            "/home/asantos/esp/esp-idf/components/freertos/FreeRTOS-Kernel/include/freertos"
+                            "${IDF_PATH}/components/freertos/FreeRTOS-Kernel/include/freertos"
                             )
 
 set(COMPONENT_REQUIRES      "mbedtls" "freertos" "esp_driver_gpio" "esp_driver_i2c")
@@ -103,6 +102,7 @@ set(COMPONENT_CFLAGS
                         "USE_RTOS"
                         "SDK_OS_FREE_RTOS"
                         "FSL_RTOS_FREE_RTOS"
+                        "SSS_HAVE_MBEDTLS_3_X"
                         "SE05X_Auth=PlatfSCP03"
                         "EXFL_SE050_AUTH_PlatfSCP03"
                         "SSS_HAVE_SE05X_Symmetric"
@@ -119,6 +119,12 @@ idf_component_get_property(mbedtls_dir mbedtls COMPONENT_DIR)
 
 target_sources(${COMPONENT_LIB} PRIVATE ${COMPONENT_SRCS})
 target_compile_definitions(${COMPONENT_LIB} PRIVATE ${COMPONENT_CFLAGS})
+# Verbose debug
+# target_compile_definitions(${COMPONENT_LIB} PUBLIC
+#    -DENABLE_FILE_LINE_ON_DBGPRINT=1
+#    -DFLOW_VERBOSE
+#    ${COMPONENT_CFLAGS}
+# )
 target_compile_options(${COMPONENT_LIB} PRIVATE -Wno-unused-variable -Wno-format-truncation -DMBEDTLS_CONFIG_FILE="mbedtls/esp_config.h" -I${mbedtls_dir}/mbedtls/port/include -I${mbedtls_dir}/mbedtls/mbedtls/include -I${mbedtls_dir}/mbedtls/mbedtls/include/mbedtls)
 
 idf_component_get_property(freertos_dir freertos COMPONENT_DIR)

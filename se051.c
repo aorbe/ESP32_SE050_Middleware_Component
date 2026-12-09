@@ -1,4 +1,5 @@
 #include "esp_log.h"
+#include "esp_heap_caps.h"
 
 #include "driver/gpio.h"
 #include "freertos/FreeRTOS.h"
@@ -12,50 +13,48 @@
 #include "psa/crypto.h"
 #include "se051.h"
 
+#define SSS_AUTH_KEY_ENC \
+    { 0x35, 0xC2, 0x56, 0x45, 0x89, 0x58, 0xA3, 0x4F, 0x61, 0x36, 0x15, 0x5F, 0x82, 0x09, 0xD6, 0xCD, }
+#define SSS_AUTH_KEY_MAC \
+    { 0xAF, 0x17, 0x7D, 0x5D, 0xBD, 0xF7, 0xC0, 0xD5, 0xC1, 0x0A, 0x05, 0xB9, 0xF1, 0x60, 0x7F, 0x78, }
+#define SSS_AUTH_KEY_DEK \
+    { 0xA1, 0xBC, 0x84, 0x38, 0xBF, 0x77, 0x93, 0x5B, 0x36, 0x1A, 0x44, 0x25, 0xFE, 0x79, 0xFA, 0x29, }
+
 static const char *TAG = "NfcSe5x";
 
 #define SCP03_MAX_AUTH_KEY_SIZE     32
 
-static sss_session_t g_session;
 static bool g_session_active = false;
+static sss_session_t g_host_session;
+static sss_key_store_t g_host_ks;
+static sss_session_t g_session;
+
 static SE_Connect_Ctx_t g_connect_ctx;
+static NXSCP03_StaticCtx_t g_static_ctx;
+static NXSCP03_DynCtx_t    g_dyn_ctx;
 
-// Default NXP Factory SCP03 base key (32 bytes AES)
-unsigned char KEY_CODE_ENC[]  = {                                                                                    \
-        0x00, 0x00, 0x00, 0x02, 0xE2, 0x9B, 0x12, 0x4E, 0xF2, 0xDC, 0xA8, 0xE3, 0x2D, 0x7A, 0xB3, 0x98, 0x56, 0x3E, \
-            0x0A, 0x0F, 0x66, 0xCF, 0xB2, 0x37, 0x31, 0xBD, 0xD4, 0xD4, 0x42, 0x27, 0x73, 0x92, 0x23, 0xCC, 0xA7,   \
-            0xE7, 0x51, 0xA4, 0x99, 0x91, 0x19, 0x68, 0x74, 0x92, 0xC9, 0x9D, 0xF2, 0x9F, 0x5B, 0x6E, 0x5E, 0x81    \
-    };
+// Standard Auth Object ID range in IoT Applet
+#define NFC_APPLET_SCP03_OBJ_ID   0x7DA00001 
+#define NFC_APPLET_SCP03_VERSION  0x0B
 
-unsigned char KEY_CODE_MAC[] =                                                                                      \
-    {                                                                                                               \
-        0x00, 0x00, 0x00, 0x02, 0x81, 0x54, 0x3E, 0x5D, 0x47, 0xDE, 0x23, 0x7C, 0x00, 0x1B, 0x16, 0xBE, 0x1B, 0x05, \
-            0xED, 0xD2, 0xD5, 0xB2, 0x4D, 0x3C, 0xD3, 0xDD, 0xD5, 0xA9, 0x40, 0x5E, 0x7D, 0x90, 0x73, 0x74, 0xDE,   \
-            0x05, 0xAC, 0x76, 0x7D, 0x87, 0xB6, 0x5E, 0x1F, 0x8E, 0xB5, 0x93, 0x53, 0x41, 0x51, 0x27, 0xE9, 0xF9    \
-    };
+/* =========================================================================
+ * Keys: SE051C (OEF ID: 0xA8FA)
+ * ========================================================================= */
+uint8_t se051c_enc[16] = { 0xBF, 0xC2, 0xDB, 0xE1, 0x82, 0x8E, 0x03, 0x5D, 0x3E, 0x7F, 0xA3, 0x6B, 0x90, 0x2A, 0x05, 0xC6 };
+uint8_t se051c_mac[16] = { 0xBE, 0xF8, 0x5B, 0xD7, 0xBA, 0x04, 0x97, 0xD6, 0x28, 0x78, 0x1C, 0xE4, 0x7B, 0x18, 0x8C, 0x96 };
+uint8_t se051c_dek[16] = { 0xD8, 0x73, 0xF3, 0x16, 0xBE, 0x29, 0x7F, 0x2F, 0xC9, 0xC0, 0xE4, 0x5F, 0x54, 0x71, 0x06, 0x99 };
 
-unsigned char KEY_CODE_DEK[] =                                                                                      \
-    {                                                                                                               \
-        0x00, 0x00, 0x00, 0x02, 0x88, 0xE0, 0x9A, 0x2B, 0x23, 0x77, 0xC3, 0xF5, 0xEE, 0x28, 0x4F, 0x7C, 0x5B, 0xD8, \
-            0x9C, 0xF5, 0xA8, 0xC9, 0xE4, 0xE3, 0xDC, 0x8D, 0x34, 0x3C, 0x00, 0x39, 0x7E, 0xA3, 0x35, 0x39, 0xFD,   \
-            0xD1, 0xE4, 0x8D, 0xA9, 0x8C, 0x41, 0xAF, 0x8C, 0x8D, 0x50, 0xFE, 0x63, 0x96, 0x46, 0x2E, 0x4D, 0xEB    \
-    };
 
 // Host context objects
-static sss_session_t   g_host_session;
 static sss_key_store_t g_host_ks;
 
-// SCP03 Static and Dynamic state containers
-static NXSCP03_StaticCtx_t g_scp03_static_ctx;
-static NXSCP03_DynCtx_t    g_scp03_dyn_ctx;
 
-static sss_status_t alloc_and_set_host_key(sss_key_store_t *pHostKs,
-                                           sss_object_t *pKeyObj,
+static sss_status_t alloc_and_set_host_key(sss_object_t *pKeyObj,
                                            uint32_t keyId,
                                            const uint8_t *pKeyData,
                                            size_t keyLen)
 {
-    sss_status_t status = sss_key_object_init(pKeyObj, pHostKs);
+    sss_status_t status = sss_key_object_init(pKeyObj, &g_host_ks);
     if (status != kStatus_SSS_Success) return status;
 
     status = sss_key_object_allocate_handle(
@@ -68,10 +67,8 @@ static sss_status_t alloc_and_set_host_key(sss_key_store_t *pHostKs,
     );
     if (status != kStatus_SSS_Success) return status;
 
-    if (pKeyData != NULL) {
-        status = sss_key_store_set_key(pHostKs, pKeyObj, pKeyData, keyLen, keyLen * 8, NULL, 0);
-    }
-    return status;
+    return sss_key_store_set_key(&g_host_ks,
+             pKeyObj, pKeyData, keyLen, keyLen * 8, NULL, 0);
 }
 
 /* Global Boot Context provided by Plug & Trust */
@@ -97,10 +94,57 @@ static sss_status_t alloc_and_set_host_key(sss_key_store_t *pHostKs,
 //     vTaskDelay(pdMS_TO_TICKS(10)); // Give SE time to boot
 // }
 
+
+// Helper to register one static SCP03 key into host RAM keystore
+static sss_status_t init_host_scp_key(sss_object_t *key_obj, uint32_t key_id,
+     const uint8_t *key_bytes, size_t key_len)
+{
+    // Initialize the key object structure
+    sss_status_t status = sss_key_object_init(key_obj, &g_host_ks);
+    if (status != kStatus_SSS_Success) {
+        return status;
+    }
+
+    // Check if the object ID already exists in the keystore
+    status = sss_key_object_get_handle(key_obj, key_id);
+    
+    if (status != kStatus_SSS_Success) {
+        // Object does NOT exist yet -> allocate a new handle
+        status = sss_key_object_allocate_handle(
+            key_obj,
+            key_id,
+            kSSS_KeyPart_Default,
+            kSSS_CipherType_AES,
+            key_len,
+            kKeyObject_Mode_Transient
+        );
+        if (status != kStatus_SSS_Success) {
+            ESP_LOGE(TAG, "sss_key_object_allocate_handle failed for id %lu: 0x%08X", key_id, status);
+            return status;
+        }
+    } else {
+        // Object already exists -> we reuse the existing handle!
+    }
+
+    // Set/update the key bytes into the keystore
+    return sss_key_store_set_key(
+        &g_host_ks,
+        key_obj,
+        key_bytes,
+        key_len,
+        key_len * 8,
+        NULL,
+        0
+    );
+}
+
+
+
 /**
  * @brief Initializes I2C, authenticates SCP03, and extracts pSe05xSession_t.
  */
-pSe05xSession_t se051_session_create(void) {
+pSe05xSession_t se051_session_create() {
+
 
     sss_status_t status;
     // ESP_LOGI(TAG, "Resetting SE051 hardware via ENA pin...");
@@ -109,63 +153,70 @@ pSe05xSession_t se051_session_create(void) {
 
     if (!g_session_active) {
 
+        // -------------------------------------------------------------
+        // Open the HOST SOFTWARE session in ESP32 RAM
+        // -------------------------------------------------------------
+        status = sss_session_open(&g_host_session, kType_SSS_Software, 0, kSSS_ConnectionType_Plain, NULL);
+        if (status != kStatus_SSS_Success) {
+            ESP_LOGE(TAG, "Failed to open Host Software session: 0x%08X", status);
+            return NULL;
+        }
+
+        status = sss_key_store_context_init(&g_host_ks, &g_host_session);
+        if (status != kStatus_SSS_Success) return NULL;
+
+        status = sss_key_store_allocate(&g_host_ks, 0);
+        if (status != kStatus_SSS_Success) return NULL;
+
+        // -------------------------------------------------------------
+        // Store SCP03 keys in ESP32 RAM
+        // -------------------------------------------------------------
+        memset(&g_static_ctx, 0, sizeof(g_static_ctx));
+        memset(&g_dyn_ctx, 0, sizeof(g_dyn_ctx));
+
+        init_host_scp_key(&g_static_ctx.Enc, 1, se051c_enc, 16);
+        init_host_scp_key(&g_static_ctx.Mac, 2, se051c_mac, 16);
+        init_host_scp_key(&g_static_ctx.Dek, 3, se051c_dek, 16);
+        init_host_scp_key(&g_dyn_ctx.Enc, 4,  se051c_enc, 16);
+        init_host_scp_key(&g_dyn_ctx.Mac, 5,  se051c_mac, 16);
+        init_host_scp_key(&g_dyn_ctx.Rmac, 6, se051c_dek, 16);
+
+
+        g_static_ctx.keyVerNo = NFC_APPLET_SCP03_VERSION;
+        g_static_ctx.key_len  = 16;
+
+        // -------------------------------------------------------------
+        // Setup connection context
+        // -------------------------------------------------------------
+        memset(&g_connect_ctx, 0, sizeof(g_connect_ctx));
+        g_connect_ctx.connType                  = kType_SE_Conn_Type_T1oI2C;
+        g_connect_ctx.portName                  = NULL;
+        g_connect_ctx.auth.authType             = kSSS_AuthType_SCP03;
+        g_connect_ctx.auth.ctx.scp03.pStatic_ctx = &g_static_ctx;
+        g_connect_ctx.auth.ctx.scp03.pDyn_ctx    = &g_dyn_ctx;
+
         // Ensure I2C peripheral is ready
         axI2CInit(NULL, NULL);
 
-        // Open host software crypto session (uses mbedTLS on ESP32)
-        // sss_status_t status = sss_host_session_open(&g_host_session, kType_SSS_mbedTLS, 0, kSSS_ConnectionType_Plain, NULL);
-        // if (status != kStatus_SSS_Success) {
-        //     ESP_LOGE("SCP03", "Failed to open host session: 0x%08X", status);
-        //     return false;
-        // }
-
-        // vTaskDelay(pdMS_TO_TICKS(100));
-        // ESP_LOGI(TAG, "sss_host_key_store_context_init");
-
-        // status = sss_host_key_store_context_init(&g_host_ks, &g_host_session);
-        // if (status != kStatus_SSS_Success) {
-        //     return false;
-        // }
-
-        // // Populate Static Keys (ENC, MAC, DEK)
-        // memset(&g_scp03_static_ctx, 0, sizeof(g_scp03_static_ctx));
-        // g_scp03_static_ctx.keyVerNo = 0x02; // 0x01/0x70 for Platform SCP
-
-        // // Allocate & set static base keys
-        // alloc_and_set_host_key(&g_host_ks, &g_scp03_static_ctx.Enc, 1, KEY_CODE_ENC, SCP03_MAX_AUTH_KEY_SIZE);
-        // alloc_and_set_host_key(&g_host_ks, &g_scp03_static_ctx.Mac, 2, KEY_CODE_MAC, SCP03_MAX_AUTH_KEY_SIZE);
-        // alloc_and_set_host_key(&g_host_ks, &g_scp03_static_ctx.Dek, 3, KEY_CODE_DEK, SCP03_MAX_AUTH_KEY_SIZE);
-
-        // // Allocate Dynamic Session Keys (handles only, values generated on handshake)
-        // memset(&g_scp03_dyn_ctx, 0, sizeof(g_scp03_dyn_ctx));
-        // alloc_and_set_host_key(&g_host_ks, &g_scp03_dyn_ctx.Enc,  4, NULL, SCP03_MAX_AUTH_KEY_SIZE);
-        // alloc_and_set_host_key(&g_host_ks, &g_scp03_dyn_ctx.Mac,  5, NULL, SCP03_MAX_AUTH_KEY_SIZE);
-        // alloc_and_set_host_key(&g_host_ks, &g_scp03_dyn_ctx.Rmac, 6, NULL, SCP03_MAX_AUTH_KEY_SIZE);
-
-        // status = sss_host_key_store_allocate(&g_host_ks, __LINE__);
-        // if (kStatus_SSS_Success != status) {
-        //     ESP_LOGE(TAG, "Host: sss_key_store_allocate failed");
-        //     return false;
-        // }
-
-        // Populate SE_Connect_Ctx_t for SCP03
-        memset(&g_connect_ctx, 0, sizeof(g_connect_ctx));
-        g_connect_ctx.connType = kType_SE_Conn_Type_T1oI2C;
-        g_connect_ctx.portName = NULL;
-        // Set SCP03 authentication mode and link context pointers
-        g_connect_ctx.auth.authType = kSSS_AuthType_None;
-        // g_connect_ctx.auth.ctx.scp03.pStatic_ctx = &g_scp03_static_ctx;
-        // g_connect_ctx.auth.ctx.scp03.pDyn_ctx    = &g_scp03_dyn_ctx;
-
-        memset(&g_session, 0, sizeof(g_session));
-
-        // Open clean, lightweight SSS session
-        status = sss_session_open(&g_session, kType_SSS_SE_SE05x, 0, kSSS_ConnectionType_Plain, &g_connect_ctx);
+        // -------------------------------------------------------------
+        // Open the Encrypted Session
+        // -------------------------------------------------------------
+        ESP_LOGI(TAG, "Starting SCP03 handshake with SE051...");
+        heap_caps_check_integrity_all(true);
+        status = sss_session_open(
+            &g_session,
+            kType_SSS_SE_SE05x,
+            0,                               // Application ID (0 for IoT Applet)
+            kSSS_ConnectionType_Encrypted,   // <--- ENCRYPTED CONNECTION
+            &g_connect_ctx                   // <--- Pointer to context
+        );
 
         if (status != kStatus_SSS_Success) {
-            ESP_LOGE("SE051", "sss_session_open failed: 0x%08X", status);
-            return false;
+            ESP_LOGE(TAG, "Failed to establish SCP03 secure session: 0x%08X", status);
+            return NULL;
         }
+
+        ESP_LOGI(TAG, "Secure SCP03 Session successfully established!");
 
         g_session_active = true;
     }
@@ -181,6 +232,19 @@ pSe05xSession_t se051_session_create(void) {
 void se051_session_close(void) {
     ESP_LOGI(TAG, "Closing SE051 session...");
     
+    // Erase the transient SCP03 keys if allocated
+    // if (&g_static_ctx.Enc.keyStore != NULL) sss_key_object_free(&g_static_ctx.Enc);
+    // if (&g_static_ctx.Mac.keyStore != NULL) sss_key_object_free(&g_static_ctx.Mac);
+    // if (&g_static_ctx.Dek.keyStore != NULL) sss_key_object_free(&g_static_ctx.Dek);
+    // if (&g_dyn_ctx.Enc.keyStore != NULL) sss_key_object_free(&g_dyn_ctx.Enc);
+    // if (&g_dyn_ctx.Mac.keyStore != NULL) sss_key_object_free(&g_dyn_ctx.Mac);
+    // if (&g_dyn_ctx.Rmac.keyStore != NULL) sss_key_object_free(&g_dyn_ctx.Rmac);
+
+    // Free the keystore RAM
+    if (g_host_ks.session != NULL) {
+        sss_key_store_context_free(&g_host_ks);
+    }
+
     if (!g_session_active) {
         return;
     }
